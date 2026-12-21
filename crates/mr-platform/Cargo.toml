@@ -1,0 +1,11 @@
+[package]
+name = "mr-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MemGo 的 Win32 系统集成：托盘图标、GDI 图标渲染"
+
+[dependencies]
+uuid = { version = "1", features = ["v5"] }
+windows.workspace = true
+windows-registry = "0.6"

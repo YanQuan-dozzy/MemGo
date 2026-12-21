@@ -1,0 +1,10 @@
+[package]
+name = "mr-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MemGo 的 Windows 内存采样与清理核心逻辑"
+
+[dependencies]
+tempfile = "3"
+windows.workspace = true

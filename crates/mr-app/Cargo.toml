@@ -1,0 +1,26 @@
+[package]
+name = "mr-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MemGo"
+
+[[bin]]
+name = "MemGo"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+windows = { workspace = true, optional = true }
+raw-window-handle = "0.6"
+async-channel.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+mr-core.workspace = true
+mr-platform.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
+
+[features]
+screenshots = ["gpui_platform/test-support", "dep:anyhow", "dep:windows"]
