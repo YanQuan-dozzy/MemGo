@@ -25,7 +25,7 @@
 
 ## 快速上手
 
-1. 下载 [Windows x64 便携版](https://github.com/YanQuan-dozzy/MemGo/releases/download/v3.5.3/MemGo-3.5.3-Windows-x64-Portable.zip)（v3.5.3，约 6.3 MiB），或到 [Releases](https://github.com/YanQuan-dozzy/MemGo/releases/latest) 查看最新版本。v3.5.3 的主程序未签名，建议先按下方说明校验压缩包。
+1. 下载 [Windows x64 便携版](https://github.com/YanQuan-dozzy/MemGo/releases/download/v3.5.3/MemGo-3.5.3-Windows-x64-Portable.zip)（v3.5.3，约 6.0 MiB），或到 [Releases](https://github.com/YanQuan-dozzy/MemGo/releases/latest) 查看最新版本。v3.5.3 的主程序未签名，建议先按下方说明校验压缩包。
 2. 完整解压到可写目录，保留 `portable.dat` 和 `vcruntime140.dll`。双击 **`MemGo.exe`** 即可查看内存，无需管理员权限。
 3. 点击「清理内存」或在主界面按 <kbd>Enter</kbd>，按提示授权。只想清理一个区域时，点按钮右侧的下拉箭头。按 <kbd>F4</kbd> 查看结果。
 
