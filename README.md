@@ -1,7 +1,4 @@
-<h1 align="center">
-  <img src="crates/mr-app/resources/app.png" width="88" height="88" alt=""><br>
-  MemGo
-</h1>
+<h1 align="center"><img src="crates/mr-app/resources/app.png" width="88" height="88" alt=""><br>MemGo</h1>
 
 <p align="center">
   <strong>Windows 内存监控与清理工具</strong><br>
