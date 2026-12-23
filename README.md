@@ -6,6 +6,14 @@ MemGo 是用 Rust 和 GPUI 编写的 Windows 内存监控与清理工具。主�
 
 支持按占用率或时间间隔自动清理，也可以手动选择清理区域。托盘图标显示实时内存占用率。按 F1 查看版本信息，使用指南和配置目录都在「帮助」菜单里。
 
+## 下载与使用
+
+从 [GitHub Releases](https://github.com/YanQuan-dozzy/MemGo/releases/latest) 下载 Windows x64 便携版，或[直接下载 v3.5.3](https://github.com/YanQuan-dozzy/MemGo/releases/download/v3.5.3/MemGo-3.5.3-Windows-x64-Portable.zip)。
+
+1. 下载同一发布页的 `SHA256SUMS.txt`。在下载目录打开 PowerShell，运行 `Get-FileHash .\MemGo-3.5.3-Windows-x64-Portable.zip -Algorithm SHA256`，核对结果与文件中的校验值一致。v3.5.3 的主程序未签名。
+2. 将压缩包完整解压到有写入权限的目录，保留 `portable.dat` 和 `vcruntime140.dll`，双击 `MemGo.exe`。
+3. 查看内存占用无需管理员权限。需要清理时按提示授权。升级前可通过「文件 → 导出配置」备份设置。
+
 ## 查看内存变化
 
 - **视图 → 内存趋势（F3）** 显示最近 60 次有效的物理内存占用率采样，每秒采样一次，最新值在右侧。纵轴随读数范围调整。下方列出系统提交量与上限、待机内存、已修改页面、进程数、线程数和句柄数。无法读取的指标显示为 `—`。
@@ -46,6 +54,8 @@ cargo test --locked --workspace
 
 通过「文件 → 导出配置」备份当前设置。导入支持不超过 1 MiB、含 `[memgo]` 或 `[memreduct]` 配置节和 `ReductMask2` 键的 INI 文件。导入会替换设置，缺省项恢复默认值。确认之前请核对清理范围和自动规则。启动项、计划任务和本机上次清理时间保持不变。配置导出不包含清理明细或进程列表。
 
-## 许可
+## 许可与致谢
 
-项目沿用 Henry++ 的 Mem Reduct 设计与部分配置格式，使用 GPL-3.0-or-later 许可。
+MemGo 采用 [GNU 通用公共许可证第 3 版](LICENSE)或任何后续版本（`GPL-3.0-or-later`），不提供任何担保。各发布版本对应的源代码可在 [Releases](https://github.com/YanQuan-dozzy/MemGo/releases) 的 **Source code** 中下载。
+
+感谢 Henry++ 的 [Mem Reduct](https://github.com/henrypp/memreduct)。MemGo 沿用了其设计与部分配置格式，使用 Rust 和 GPUI 实现。第三方组件的来源及许可见[第三方声明](THIRD_PARTY_NOTICES.md)。
