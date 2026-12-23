@@ -2,9 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError,
-};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::PCWSTR;
 
@@ -35,8 +33,8 @@ pub fn acquire_single_instance_timeout(name: &str, timeout: Duration) -> bool {
                     // 已有实例持有：关掉这次多拿到的引用，稍后重试
                     let _ = CloseHandle(handle);
                 }
-                // 普通进程可能没有权限以完全访问模式打开管理员实例的互斥体。
-                Err(err) => return err.code() != ERROR_ACCESS_DENIED.to_hresult(),
+                // 包括拒绝访问、对象类型冲突在内的失败都没有取得锁。
+                Err(_) => return false,
             }
         }
 
@@ -45,5 +43,20 @@ pub fn acquire_single_instance_timeout(name: &str, timeout: Duration) -> bool {
         }
 
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Threading::CreateEventW;
+    use windows::core::{GUID, HSTRING, Owned};
+
+    #[test]
+    fn name_collision_with_an_event_does_not_grant_ownership() {
+        let name = format!(r"Local\MemGo.Test.{}", GUID::new().unwrap().to_u128());
+        let _event =
+            unsafe { Owned::new(CreateEventW(None, false, false, &HSTRING::from(&name)).unwrap()) };
+        assert!(!acquire_single_instance(&name));
     }
 }

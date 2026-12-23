@@ -145,7 +145,7 @@ fn config_paths() -> (PathBuf, PathBuf) {
         .and_then(|path| path.parent().map(Path::to_path_buf));
 
     if let Some(dir) = exe_dir
-        && (std::env::args().any(|arg| arg == "-portable" || arg == "--portable")
+        && (std::env::args_os().any(|arg| arg == "-portable" || arg == "--portable")
             || dir.join("portable.dat").exists()
             || dir.join(LEGACY_CONFIG).is_file()
             || dir.join(CONFIG_FILE_NAME).exists())
@@ -258,8 +258,12 @@ impl Settings {
         std::fs::File::open(path)?
             .take(1_048_577)
             .read_to_end(&mut bytes)?;
+        let utf16 = matches!(bytes.as_slice(), [0xff, 0xfe, ..] | [0xfe, 0xff, ..]);
+        if bytes.len() > 1_048_576 || (utf16 && !bytes.len().is_multiple_of(2)) {
+            return Err(invalid());
+        }
         let text = decode(&bytes);
-        if bytes.len() > 1_048_576 || text.contains(['\0', '\u{fffd}']) {
+        if text.contains(['\0', '\u{fffd}']) {
             return Err(invalid());
         }
         // 与序列化器使用同一套已知键，兼容旧配置的十六进制和 0/1。
@@ -640,13 +644,93 @@ pub fn save_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+    persist_with_retry(file, path, std::thread::sleep)
+}
+
+fn persist_with_retry(
+    mut file: tempfile::NamedTempFile,
+    path: &Path,
+    mut wait: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, WIN32_ERROR,
+    };
+    // Windows 上其他句柄可能短暂阻止替换。只重试重命名，始终保留旧文件。
+    for millis in [5, 10, 20, 40] {
+        let err = match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+        if !matches!(
+            err.error
+                .raw_os_error()
+                .map(|code| WIN32_ERROR(code as u32)),
+            Some(ERROR_ACCESS_DENIED | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
+        ) {
+            return Err(err.error);
+        }
+        file = err.file;
+        wait(std::time::Duration::from_millis(millis));
+    }
+    file.persist(path).map(|_| ()).map_err(|err| err.error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_rejects_truncated_utf16_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfer.ini");
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend(
+            "[memgo]\nReductMask2=1"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(Settings::import(&path).unwrap().reduct_mask, 1);
+        bytes.push(b'2');
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            Settings::import(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let mut large = b"[memgo]\nReductMask2=1\n;".to_vec();
+        large.resize(1_048_577, b'x');
+        std::fs::write(&path, large).unwrap();
+        assert_eq!(
+            Settings::import(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn transient_lock_retries_the_same_atomic_replace() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, b"old").unwrap();
+        let mut lock = Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap(),
+        );
+        let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        file.write_all(b"new").unwrap();
+        persist_with_retry(file, &path, |delay| {
+            assert_eq!(std::fs::read(&path).unwrap(), b"old");
+            drop(lock.take());
+            std::thread::sleep(delay);
+        })
+        .unwrap();
+        assert!(lock.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn imports_validate_without_falling_back_to_defaults() {

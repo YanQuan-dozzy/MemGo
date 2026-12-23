@@ -100,7 +100,7 @@ impl State {
             return;
         }
         self.settings = next;
-        self.pressure = PressureWatch::default();
+        self.pressure.streak = None;
         self.apply_always_on_top(self.settings.always_on_top);
         self.status = self
             .strings()

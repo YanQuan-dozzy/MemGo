@@ -136,7 +136,7 @@ pub struct State {
     snapshot: MemorySnapshot,
     monitor: monitor::Monitor,
     daily: Option<Result<daily::Report, String>>,
-    loading_daily: bool,
+    daily_task: Option<gpui::Task<()>>,
     pressure: PressureWatch,
     ranking: desktop::Ranking,
     widget: Option<gpui::WindowHandle<desktop::Widget>>,
@@ -247,8 +247,12 @@ impl State {
             snapshot: MemorySnapshot::sample(),
             monitor: monitor::Monitor::default(),
             daily: None,
-            loading_daily: false,
-            pressure: PressureWatch::default(),
+            daily_task: None,
+            pressure: PressureWatch::from_last_run(
+                settings.statistic_last_reduct,
+                unix_now(),
+                Instant::now(),
+            ),
             ranking: desktop::Ranking::default(),
             widget: None,
             widget_opening: false,
@@ -330,6 +334,7 @@ impl State {
         match msg {
             Msg::Sample(snapshot, sampled_at) => {
                 if sampled_at.elapsed() >= Duration::from_secs(2) {
+                    self.pressure.streak = None;
                     return;
                 }
                 self.snapshot = snapshot;
@@ -378,6 +383,7 @@ impl State {
 
                 // 原版每次清理都会把时间写进 StatisticLastReduct
                 self.settings.statistic_last_reduct = unix_now();
+                self.pressure.cleaned(Instant::now());
                 let record = self
                     .monitor
                     .record(win::local_timestamp(), mask, trigger, report);
@@ -391,16 +397,20 @@ impl State {
                     self.tone = Tone::Warn;
                 }
 
-                if self.settings.log_clean_results
-                    && let Err(err) = Self::write_log(&self.config_path, record)
-                {
-                    self.status = format!(
-                        "{} · {} {err}",
-                        self.status,
-                        strings.local("日志写入失败", "Log write failed")
-                    )
-                    .into();
-                    self.tone = Tone::Warn;
+                if self.settings.log_clean_results {
+                    match Self::write_log(&self.config_path, record) {
+                        Ok(()) if self.ui.info == Some(Info::Daily) => self.show_daily(cx),
+                        Ok(()) => {}
+                        Err(err) => {
+                            self.status = format!(
+                                "{} · {} {err}",
+                                self.status,
+                                strings.local("日志写入失败", "Log write failed")
+                            )
+                            .into();
+                            self.tone = Tone::Warn;
+                        }
+                    }
                 }
 
                 if let Some(tray) = self.tray
@@ -437,7 +447,9 @@ impl State {
             }
             TrayEvent::Show => {
                 // 与原版一致：显示/隐藏来回切换
-                win::toggle_window_by_title(WINDOW_TITLE);
+                if let Some(handle) = self.main_window() {
+                    win::toggle_window(handle);
+                }
             }
             TrayEvent::Clean => self.request_clean(self.settings.reduct_mask, cx),
             TrayEvent::ToggleRegion(mask) => self.toggle_region(mask, cx),
@@ -477,13 +489,25 @@ impl State {
         }
     }
 
+    fn main_window(&self) -> Option<isize> {
+        self.ui
+            .hwnd
+            .or_else(|| win::find_window(WINDOW_TITLE, false))
+    }
+
+    fn show_main_window(&self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.main_window() {
+            win::activate_window(handle);
+        }
+        cx.activate(true);
+    }
+
     fn open_from_tray(&mut self, cx: &mut Context<Self>) {
         self.ui.menu = None;
         self.ui.regions_popup = false;
         self.ui.info = None;
         self.ui.edit = None;
-        win::activate_window_by_title(WINDOW_TITLE);
-        cx.activate(true);
+        self.show_main_window(cx);
     }
 
     fn write_log(
@@ -533,8 +557,7 @@ impl State {
             self.ui.confirm = Some(Confirm::Warning(mask));
             self.ui.confirm_dont_ask = false;
             // 托盘菜单触发时窗口可能是最小化的，先把主窗拉到前台
-            win::activate_window_by_title(WINDOW_TITLE);
-            cx.activate(true);
+            self.show_main_window(cx);
             cx.notify();
             return;
         }
@@ -571,8 +594,7 @@ impl State {
         if self.settings.is_show_reduct_confirmation {
             self.ui.confirm = Some(Confirm::Clean(mask));
             self.ui.confirm_dont_ask = false;
-            win::activate_window_by_title(WINDOW_TITLE);
-            cx.activate(true);
+            self.show_main_window(cx);
             cx.notify();
             return;
         }
@@ -600,7 +622,7 @@ impl State {
             return;
         }
         self.running = Some((mask, trigger));
-        self.pressure = PressureWatch::default();
+        self.pressure.streak = None;
         self.status = SharedString::from(if automatic {
             self.strings().status_auto_cleaning
         } else {
@@ -610,17 +632,24 @@ impl State {
         cx.notify();
 
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let report = mr_core::clean(mask);
-            let _ = tx.send_blocking(Msg::Cleaned(report));
-        });
+        if let Err(err) = std::thread::Builder::new()
+            .name("mr-clean".into())
+            .spawn(move || {
+                let report = mr_core::clean(mask);
+                let _ = tx.send_blocking(Msg::Cleaned(report));
+            })
+        {
+            self.running = None;
+            self.status = err.to_string().into();
+            self.tone = Tone::Danger;
+        }
     }
 
     fn relaunch(&mut self, mask: Option<RegionMask>, cx: &mut Context<Self>) {
         if self.elevated || self.busy() {
             return;
         }
-        let portable = if std::env::args().any(|a| a == "-portable" || a == "--portable") {
+        let portable = if std::env::args_os().any(|a| a == "-portable" || a == "--portable") {
             " -portable"
         } else {
             ""
@@ -694,7 +723,7 @@ impl State {
     }
 }
 
-pub(crate) fn unix_now() -> u64 {
+fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_secs())
@@ -860,8 +889,9 @@ impl State {
                 && !std::mem::take(&mut self.ui.regions_popup)
                 && self.ui.page.take().is_none()
                 && self.tray.is_some()
+                && let Some(handle) = self.main_window()
             {
-                win::toggle_window_by_title(WINDOW_TITLE);
+                win::hide_window(handle);
             }
         } else if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.shift {
             match name {

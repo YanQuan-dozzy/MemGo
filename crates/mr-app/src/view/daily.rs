@@ -1,7 +1,7 @@
 //! 从已有 memgo.log 生成按日汇总，不额外保存清理明细。
 use super::*;
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 
 #[derive(Default)]
 struct Day {
@@ -40,7 +40,28 @@ fn parse_line(line: &str) -> Option<(&str, bool, Option<i64>)> {
     {
         return None;
     }
-    u32::from_str_radix(fields.next()?.strip_prefix("mask=0x")?, 16).ok()?;
+    // 上面已验证定长 ASCII 格式。无效日期不能挤掉最近 30 天中的有效记录。
+    let year = date[..4].parse::<u32>().ok()?;
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match &date[5..7] {
+        "02" if leap => 29,
+        "02" => 28,
+        "04" | "06" | "09" | "11" => 30,
+        "01" | "03" | "05" | "07" | "08" | "10" | "12" => 31,
+        _ => return None,
+    };
+    if year == 0
+        || !(1..=days).contains(&date[8..].parse::<u8>().ok()?)
+        || &time[..2] > "23"
+        || &time[3..5] > "59"
+        || &time[6..] > "59"
+    {
+        return None;
+    }
+    let mask = u32::from_str_radix(fields.next()?.strip_prefix("mask=0x")?, 16).ok()?;
+    if mask == 0 || mask & !REGION_ALL != 0 {
+        return None;
+    }
     let value = fields.next()?.strip_prefix("freed=")?;
     let freed = if value == "NA" {
         None
@@ -51,15 +72,30 @@ fn parse_line(line: &str) -> Option<(&str, bool, Option<i64>)> {
         return None;
     }
     let passed = fields.next()?.strip_prefix("ok=")?.parse().ok()?;
-    Some((date, passed, freed))
+    fields.next().is_none().then_some((date, passed, freed))
 }
 
 impl Report {
-    pub(super) fn read(reader: impl BufRead) -> io::Result<Self> {
+    pub(super) fn read(mut reader: impl BufRead) -> io::Result<Self> {
+        // 正常日志行不到 100 字节。损坏或缺少换行时，不为整份日志分配内存。
+        const MAX_LINE: usize = 256;
         let mut days = BTreeMap::<String, Day>::new();
-        for line in reader.lines() {
-            let line = line?;
-            let Some((date, ok, freed)) = parse_line(&line) else {
+        let mut line = Vec::with_capacity(MAX_LINE);
+        loop {
+            line.clear();
+            let len = reader
+                .by_ref()
+                .take(MAX_LINE as u64)
+                .read_until(b'\n', &mut line)?;
+            if len == 0 {
+                break;
+            }
+            if len == MAX_LINE && !line.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
+                continue;
+            }
+            let Some((date, ok, freed)) = std::str::from_utf8(&line).ok().and_then(parse_line)
+            else {
                 continue;
             };
             let day = days.entry(date.into()).or_default();
@@ -108,24 +144,19 @@ impl State {
     pub(super) fn show_daily(&mut self, cx: &mut Context<Self>) {
         self.ui.info = Some(Info::Daily);
         cx.notify();
-        if self.loading_daily {
-            return;
-        }
-        self.loading_daily = true;
         self.daily = None;
         let path = self.config_path.with_file_name("memgo.log");
         let load = cx
             .background_executor()
             .spawn(async move { Report::load(path) });
-        cx.spawn(async move |this, cx| {
+        // 新记录写入后取消上一次读取的回调，避免过期结果覆盖新日报。
+        self.daily_task = Some(cx.spawn(async move |this, cx| {
             let report = load.await.map_err(|err| err.to_string());
             let _ = this.update(cx, |state, cx| {
-                state.loading_daily = false;
                 state.daily = Some(report);
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     pub(super) fn render_daily(
@@ -177,6 +208,29 @@ mod tests {
         let input = b"[2026-12-20 09:00:00] mask=0xE7 freed=120 bytes ok=true\ninvalid\n[2026-12-20 10:00:00] mask=0xE7 freed=-20 bytes ok=false\n[2026-12-20 11:00:00] mask=0x01 freed=NA bytes ok=true\n";
         let report = Report::read(&input[..]).unwrap();
         assert_eq!(report.csv().lines().nth(1), Some("2026-12-20,3,2,2,-50"));
+    }
+
+    #[test]
+    fn damaged_lines_do_not_hide_or_distort_valid_days() {
+        let mut log = b"[2024-02-29 23:59:59] mask=0xE7 freed=10 bytes ok=true\r\n\xff\n".to_vec();
+        log.extend([b' '; 8192]);
+        log.extend_from_slice(b"[2026-01-01 00:00:00] mask=0x01 freed=99 bytes ok=true\n");
+        for stamp in [
+            "2026-02-29 01:00:00",
+            "2026-04-31 12:00:00",
+            "2026-01-01 24:00:00",
+            "2026-13-01 11:11:11",
+        ] {
+            log.extend_from_slice(
+                format!("[{stamp}] mask=0x01 freed=99 bytes ok=true\n").as_bytes(),
+            );
+        }
+        log.extend_from_slice(b"[2026-01-01 01:00:00] mask=0x100 freed=1 bytes ok=true\n[2026-01-01 02:00:00] mask=0x01 freed=NA bytes ok=false");
+        let report = Report::read(log.as_slice()).unwrap();
+        assert_eq!(
+            report.csv().lines().skip(1).collect::<Vec<_>>(),
+            ["2024-02-29,1,1,1,-10", "2026-01-01,1,0,0,"]
+        );
     }
 
     #[test]

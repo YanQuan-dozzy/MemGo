@@ -16,7 +16,7 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextLengthW, GetWindowTextW, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG,
     ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LoadImageW, SW_HIDE,
-    SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
     SetWindowPos, ShowWindow, WM_SETICON,
 };
 use windows::core::{BOOL, PCWSTR};
@@ -428,19 +428,22 @@ pub fn find_window_by_title(title: &str) -> Option<isize> {
 
 /// 切换窗口显示状态（原版托盘左键 / 菜单「显示」的行为）
 pub fn toggle_window_by_title(title: &str) {
-    let Some(found) = find_window(title, false) else {
-        return;
-    };
+    if let Some(handle) = find_window(title, false) {
+        toggle_window(handle);
+    }
+}
 
+pub fn hide_window(handle: isize) {
     unsafe {
-        let hwnd = HWND(found as *mut core::ffi::c_void);
+        let _ = ShowWindow(HWND(handle as *mut _), SW_HIDE);
+    }
+}
 
-        if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
-        }
+pub fn toggle_window(handle: isize) {
+    if window_visible(handle) {
+        hide_window(handle);
+    } else {
+        activate_window(handle);
     }
 }
 
@@ -450,13 +453,22 @@ pub fn activate_window_by_title(title: &str) -> bool {
         return false;
     };
 
+    activate_window(found);
+    true
+}
+
+pub fn activate_window(handle: isize) {
     unsafe {
-        let hwnd = HWND(found as *mut core::ffi::c_void);
-        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let hwnd = HWND(handle as *mut _);
+        // 已最大化的窗口从托盘恢复时保持最大化。
+        let command = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, command);
         let _ = SetForegroundWindow(hwnd);
     }
-
-    true
 }
 
 pub fn system_is_chinese() -> bool {

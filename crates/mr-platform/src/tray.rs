@@ -11,7 +11,7 @@ use uuid::Uuid;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
     NIF_GUID, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
@@ -561,7 +561,7 @@ fn bind_hotkey(hwnd: HWND, hotkey: Option<Hotkey>) {
             && RegisterHotKey(
                 Some(hwnd),
                 HOTKEY_ID,
-                HOT_KEY_MODIFIERS(key.modifiers),
+                HOT_KEY_MODIFIERS(key.modifiers) | MOD_NOREPEAT,
                 key.virtual_key,
             )
             .is_err()
@@ -602,7 +602,7 @@ unsafe extern "system" fn wnd_proc(
             );
             LRESULT(0)
         }
-        WM_HOTKEY => {
+        WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => {
             dispatch(TrayEvent::HotkeyClean);
             LRESULT(0)
         }
@@ -720,7 +720,7 @@ impl Tray {
                 }
 
                 let mut message = MSG::default();
-                while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }

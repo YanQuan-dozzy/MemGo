@@ -18,7 +18,7 @@ use mr_core::{
     acquire_single_instance, enable_cleanup_privileges, is_elevated,
 };
 use mr_platform::{Hotkey, Tray, activate_window_by_title, frame};
-use view::{Msg, State, tray_strings_for, tray_style_for, unix_now};
+use view::{Msg, State, tray_strings_for, tray_style_for};
 
 const SINGLE_INSTANCE_NAME: &str = "Global\\MemGo.SingleInstance";
 const WINDOW_TITLE: &str = env!("CARGO_BIN_NAME");
@@ -61,12 +61,28 @@ struct AutoClean {
 const AUTOCLEAN_COOLDOWN_SECS: u64 = 30;
 
 /// 只把连续的有效采样计入高占用时间，休眠、采样中断和规则变更都会重新计时。
-#[derive(Default)]
 struct PressureWatch {
     streak: Option<(Instant, Instant, u32, u32)>,
+    reference: Instant,
+    previous_age: Duration,
 }
 
 impl PressureWatch {
+    // 只在启动时用系统时间换算上次清理距今多久。运行期间调时不会跳过冷却或阻塞定时清理。
+    fn from_last_run(last_run: u64, now: u64, reference: Instant) -> Self {
+        Self {
+            streak: None,
+            reference,
+            previous_age: Duration::from_secs(now.saturating_sub(last_run)),
+        }
+    }
+
+    fn cleaned(&mut self, now: Instant) {
+        self.streak = None;
+        self.reference = now;
+        self.previous_age = Duration::ZERO;
+    }
+
     fn evaluate(
         &mut self,
         settings: &Settings,
@@ -85,7 +101,10 @@ impl PressureWatch {
             return None;
         }
         auto.threshold_enabled = self.ready(settings, snapshot, sampled_at);
-        let trigger = auto.due(snapshot.physical_percent(), settings.statistic_last_reduct)?;
+        let age = self
+            .previous_age
+            .saturating_add(sampled_at.saturating_duration_since(self.reference));
+        let trigger = auto.due(snapshot.physical_percent(), age.as_secs())?;
         Some((auto.mask, trigger))
     }
 
@@ -136,14 +155,11 @@ impl AutoClean {
         }
     }
 
-    /// `last_run` 是上次清理的 Unix 秒（持久化在 `StatisticLastReduct`）
-    fn due(&self, percent: u32, last_run: u64) -> Option<CleanTrigger> {
+    fn due(&self, percent: u32, age: u64) -> Option<CleanTrigger> {
         if !self.privileged || self.mask == 0 || (!self.threshold_enabled && !self.interval_enabled)
         {
             return None;
         }
-
-        let age = unix_now().saturating_sub(last_run);
 
         if age < AUTOCLEAN_COOLDOWN_SECS {
             return None;
@@ -180,7 +196,8 @@ fn parse_options() -> Options {
         help: false,
     };
 
-    for arg in std::env::args().skip(1) {
+    for arg in std::env::args_os().skip(1) {
+        let Some(arg) = arg.to_str() else { continue };
         match arg.to_ascii_lowercase().as_str() {
             "--elevated" => options.elevated = true,
             // 与原版一致：-clean 清理默认区域，-clean:full 清理全部区域
@@ -375,9 +392,15 @@ fn main() {
             },
             move |window, cx| {
                 if tray.is_some() {
-                    window.on_window_should_close(cx, |_, _| {
-                        mr_platform::toggle_window_by_title(WINDOW_TITLE);
-                        false
+                    window.on_window_should_close(cx, |window, _| {
+                        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                        if let Ok(handle) = HasWindowHandle::window_handle(window)
+                            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+                        {
+                            mr_platform::win::hide_window(handle.hwnd.get());
+                            return false;
+                        }
+                        true
                     });
                 }
                 state_for_window
@@ -401,10 +424,7 @@ mod tests {
     use super::*;
     use mr_core::REGION_ALL;
 
-    /// 冷却期已过的上次清理时间
-    fn stale() -> u64 {
-        unix_now().saturating_sub(AUTOCLEAN_COOLDOWN_SECS + 1)
-    }
+    const AFTER_COOLDOWN: u64 = AUTOCLEAN_COOLDOWN_SECS + 1;
 
     fn auto_clean(threshold: u32, privileged: bool) -> AutoClean {
         let settings = Settings {
@@ -425,13 +445,13 @@ mod tests {
     #[test]
     fn auto_clean_requires_elevation() {
         let auto = auto_clean(10, false);
-        assert!(auto.due(99, stale()).is_none());
+        assert!(auto.due(99, AFTER_COOLDOWN).is_none());
     }
 
     #[test]
     fn auto_clean_triggers_above_threshold() {
         let auto = auto_clean(10, true);
-        assert_eq!(auto.due(50, stale()), Some(CleanTrigger::Threshold));
+        assert_eq!(auto.due(50, AFTER_COOLDOWN), Some(CleanTrigger::Threshold));
         assert_eq!(auto.mask & REGION_FREEZES, 0);
         assert_ne!(auto.mask & 0x01, 0);
     }
@@ -439,14 +459,14 @@ mod tests {
     #[test]
     fn auto_clean_ignores_below_threshold() {
         let auto = auto_clean(90, true);
-        assert!(auto.due(50, stale()).is_none());
+        assert!(auto.due(50, AFTER_COOLDOWN).is_none());
     }
 
     #[test]
     fn auto_clean_respects_cooldown() {
         let auto = auto_clean(10, true);
         // 刚清理过（last_run = 现在）时不得重复触发
-        assert!(auto.due(50, unix_now()).is_none(), "冷却期内不应重复触发");
+        assert!(auto.due(50, 0).is_none(), "冷却期内不应重复触发");
     }
 
     #[test]
@@ -461,7 +481,7 @@ mod tests {
 
         let auto = AutoClean::from_settings(&settings, true);
 
-        assert_eq!(auto.due(50, stale()), Some(CleanTrigger::Threshold));
+        assert_eq!(auto.due(50, AFTER_COOLDOWN), Some(CleanTrigger::Threshold));
         assert_eq!(auto.mask, REGION_ALL);
     }
 
@@ -476,9 +496,61 @@ mod tests {
         let auto = AutoClean::from_settings(&settings, true);
 
         // 90 秒前清理过，1 分钟间隔应当到点
-        assert_eq!(auto.due(5, unix_now() - 90), Some(CleanTrigger::Interval));
+        assert_eq!(auto.due(5, 90), Some(CleanTrigger::Interval));
         // 刚清理过则不应触发
-        assert!(auto.due(5, unix_now()).is_none());
+        assert!(auto.due(5, 0).is_none());
+    }
+
+    #[test]
+    fn completion_restarts_cooldown_even_after_long_uptime() {
+        let settings = Settings {
+            autoreduct_enable: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut watch = PressureWatch::from_last_run(0, 3600, start);
+        let mut sample = MemorySnapshot::default();
+        sample.physical.total_bytes = 100;
+        sample.physical.used_bytes = 98;
+        watch.cleaned(start);
+        for seconds in [0, 29, 30] {
+            let due = watch.evaluate(
+                &settings,
+                true,
+                &sample,
+                start + Duration::from_secs(seconds),
+                || false,
+            );
+            assert_eq!(due.is_some(), seconds == 30);
+        }
+    }
+
+    #[test]
+    fn interval_uses_elapsed_time_even_if_last_run_is_in_the_future() {
+        let settings = Settings {
+            autoreduct_interval_enable: true,
+            autoreduct_interval_value: 1,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        for (last_run, remaining) in [(u64::MAX, 60), (960, 20), (940, 0)] {
+            let mut watch = PressureWatch::from_last_run(last_run, 1000, start);
+            let mut check = |elapsed| {
+                watch
+                    .evaluate(
+                        &settings,
+                        true,
+                        &MemorySnapshot::default(),
+                        start + Duration::from_secs(elapsed),
+                        || false,
+                    )
+                    .map(|(_, trigger)| trigger)
+            };
+            if remaining > 0 {
+                assert_eq!(check(remaining - 1), None);
+            }
+            assert_eq!(check(remaining), Some(CleanTrigger::Interval));
+        }
     }
 
     #[test]
@@ -490,8 +562,8 @@ mod tests {
             pause_fullscreen: true,
             ..Default::default()
         };
-        let mut watch = PressureWatch::default();
         let start = Instant::now();
+        let mut watch = PressureWatch::from_last_run(0, 3600, start);
         let mut check = |s: &Settings, seconds, percent, fullscreen| {
             let mut sample = MemorySnapshot::default();
             sample.physical.total_bytes = 100;
@@ -546,6 +618,6 @@ mod tests {
             ..Settings::default()
         };
         let auto = AutoClean::from_settings(&settings, true);
-        assert_eq!(auto.due(80, unix_now() - 90), Some(CleanTrigger::Both));
+        assert_eq!(auto.due(80, 90), Some(CleanTrigger::Both));
     }
 }
