@@ -12,8 +12,12 @@
 
 ## 图标资源
 
-`crates/mr-app/resources/app-master.png` 是由内置 imagegen 生成的透明原图，生成提示词保存在 [icon-prompt.txt](icon-prompt.txt)。替换原图后运行以下命令重新打包 Windows 多尺寸图标 `app.ico` 和关于页图标 `app.png`，并导出各尺寸预览。
+MemGo 的图标将内存条和实时监控波形结合在一起。`crates/mr-app/resources/app-master.png` 是由内置 ImageGen 生成的透明原图，提示词保存在 [icon-prompt.txt](icon-prompt.txt)。
+
+运行以下命令可生成 Windows 图标 `app.ico`（15 种尺寸，16 至 256 像素）和关于页及 README 使用的 `app.png`（128 像素），并导出各尺寸预览。
 
 ```powershell
 .\tools\make-icon.ps1 -PreviewDir target/shots
 ```
+
+脚本对 32 像素及以下的图标单独对齐波形和触点，16 和 20 像素版本将触点简化为四个。更换原图时，请同步调整 [make-icon.ps1](make-icon.ps1) 中的 `Draw-SmallIcon`。托盘上的实时占用率由程序单独绘制。
