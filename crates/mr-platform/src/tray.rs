@@ -139,7 +139,7 @@ impl Hotkey {
 }
 
 /// 托盘外观与阈值，全部来自 ini 的 `Tray*` 键
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayStyle {
     pub font_family: String,
     /// 负值表示字符高度（与 LOGFONT 一致）
@@ -808,6 +808,7 @@ impl Tray {
     pub fn update_style(&self, style: TrayStyle) {
         if let Some(state) = STYLE.get()
             && let Ok(mut guard) = state.lock()
+            && *guard != style
         {
             *guard = style;
             ICON_PERCENT.store(u32::MAX, Ordering::Relaxed);

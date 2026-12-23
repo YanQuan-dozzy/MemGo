@@ -46,6 +46,8 @@ pub struct Strings {
     // 菜单
     pub file: &'static str,
     pub view: &'static str,
+    pub trend: &'static str,
+    pub history: &'static str,
     pub settings_menu: &'static str,
     pub help: &'static str,
     pub settings_item: &'static str,
@@ -167,6 +169,8 @@ pub static ZH: Strings = Strings {
 
     file: "文件",
     view: "视图",
+    trend: "内存趋势",
+    history: "清理记录",
     settings_menu: "设置",
     help: "帮助",
     settings_item: "设置…",
@@ -274,6 +278,8 @@ pub static EN: Strings = Strings {
 
     file: "File",
     view: "View",
+    trend: "Memory trend",
+    history: "Cleanup history",
     settings_menu: "Settings",
     help: "Help",
     settings_item: "Settings…",

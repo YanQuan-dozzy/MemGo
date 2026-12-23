@@ -47,6 +47,8 @@ pub struct MemorySnapshot {
     pub system_cache: MemoryObject,
 
     pub page_size: u64,
+    /// 查询失败时区分「无数据」和实际的零页。
+    pub memory_lists_available: bool,
     pub standby_bytes: u64,
     pub modified_bytes: u64,
     pub process_count: u32,
@@ -102,6 +104,7 @@ impl MemorySnapshot {
             )
         };
         if nt_success(result) {
+            snapshot.memory_lists_available = snapshot.page_size != 0;
             snapshot.standby_bytes = list.standby_pages() as u64 * snapshot.page_size;
             snapshot.modified_bytes = list.modified_page_count as u64 * snapshot.page_size;
         }

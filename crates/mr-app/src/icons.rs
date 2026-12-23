@@ -31,6 +31,7 @@ pub enum Icon {
     Warn,
     Layers,
     Clock,
+    Trend,
 }
 
 macro_rules! path {
@@ -82,6 +83,7 @@ impl Icon {
             Self::Warn => path!("M12 3 1.5 21h21zM12 10v4m0 3v.5"),
             Self::Layers => path!("M12 3 2 8l10 5 10-5zM2 12l10 5 10-5M2 16l10 5 10-5"),
             Self::Clock => path!("M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2"),
+            Self::Trend => path!("M3 4v16h18M6 14l5-5 4 3 6-7"),
         };
         svg()
             .data(data.as_bytes())

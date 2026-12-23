@@ -463,6 +463,119 @@ pub fn system_is_chinese() -> bool {
     unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 4 }
 }
 
+pub fn window_visible(handle: isize) -> bool {
+    let hwnd = HWND(handle as *mut _);
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FileAction {
+    Import,
+    Export,
+    Report,
+}
+
+/// 文件对话框只选择路径，取消与系统错误分开处理。
+pub fn choose_file(owner: isize, action: FileAction) -> Result<Option<std::path::PathBuf>, String> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+        OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::core::{PWSTR, w};
+    let mut file = vec![0u16; 32768];
+    let (name, filter, extension) = match action {
+        FileAction::Report => ("MemGo-report.csv", w!("CSV (*.csv)\0*.csv\0"), w!("csv")),
+        _ => ("MemGo-backup.ini", w!("INI (*.ini)\0*.ini\0"), w!("ini")),
+    };
+    let open = action == FileAction::Import;
+    if !open {
+        for (slot, unit) in file.iter_mut().zip(name.encode_utf16()) {
+            *slot = unit;
+        }
+    }
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(owner as *mut _),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrFilter: filter,
+        nFilterIndex: 1,
+        lpstrDefExt: extension,
+        Flags: OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | if open {
+                OFN_FILEMUSTEXIST
+            } else {
+                OFN_OVERWRITEPROMPT
+            },
+        ..Default::default()
+    };
+    let ok = unsafe {
+        if open {
+            GetOpenFileNameW(&mut dialog)
+        } else {
+            GetSaveFileNameW(&mut dialog)
+        }
+    };
+    if !ok.as_bool() {
+        let code = unsafe { CommDlgExtendedError() }.0;
+        return if code == 0 {
+            Ok(None)
+        } else {
+            Err(format!("Win32 0x{code:X}"))
+        };
+    }
+    let len = file.iter().position(|&x| x == 0).unwrap_or(file.len());
+    Ok(Some(std::ffi::OsString::from_wide(&file[..len]).into()))
+}
+
+/// Shell 可识别演示和独占全屏，窗口边界补充无边框全屏游戏和视频。
+pub fn fullscreen_active() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::Shell::{
+        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
+    };
+    unsafe {
+        if matches!(
+            SHQueryUserNotificationState(),
+            Ok(QUNS_PRESENTATION_MODE | QUNS_RUNNING_D3D_FULL_SCREEN)
+        ) {
+            return true;
+        }
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() || hwnd == GetDesktopWindow() || hwnd == GetShellWindow() {
+            return false;
+        }
+        let mut class = [0; 64];
+        let len = GetClassNameW(hwnd, &mut class) as usize;
+        if matches!(
+            String::from_utf16_lossy(&class[..len]).as_str(),
+            "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return false;
+        }
+        let mut rect = RECT::default();
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetWindowRect(hwnd, &mut rect).is_ok()
+            && GetMonitorInfoW(monitor, &mut info).as_bool()
+            && rect.left <= info.rcMonitor.left
+            && rect.right >= info.rcMonitor.right
+            && rect.top <= info.rcMonitor.top
+            && rect.bottom >= info.rcMonitor.bottom
+    }
+}
+
 pub fn local_timestamp() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     format!(

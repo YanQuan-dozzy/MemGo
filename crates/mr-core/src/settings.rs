@@ -41,6 +41,9 @@ pub struct Settings {
     pub autoreduct_enable: bool,
     /// 触发阈值 0-100
     pub autoreduct_value: u32,
+    pub smart_enabled: bool,
+    pub smart_seconds: u32,
+    pub pause_fullscreen: bool,
     /// 按间隔自动清理
     pub autoreduct_interval_enable: bool,
     /// 间隔分钟数 1-1440
@@ -96,6 +99,9 @@ impl Default for Settings {
 
             autoreduct_enable: false,
             autoreduct_value: 90,
+            smart_enabled: false,
+            smart_seconds: 10,
+            pause_fullscreen: false,
             autoreduct_interval_enable: false,
             autoreduct_interval_value: 30,
             is_allow_standby_list_cleanup: false,
@@ -244,6 +250,60 @@ fn decode(bytes: &[u8]) -> String {
 }
 
 impl Settings {
+    /// 手动导入时不允许将读取失败或无关的 INI 当成默认配置。
+    pub fn import(path: &Path) -> std::io::Result<Self> {
+        use std::io::{ErrorKind, Read};
+        let invalid = || std::io::Error::from(ErrorKind::InvalidData);
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(1_048_577)
+            .read_to_end(&mut bytes)?;
+        let text = decode(&bytes);
+        if bytes.len() > 1_048_576 || text.contains(['\0', '\u{fffd}']) {
+            return Err(invalid());
+        }
+        // 与序列化器使用同一套已知键，兼容旧配置的十六进制和 0/1。
+        let defaults = Self::default().render();
+        let mut in_section = false;
+        let mut found_mask = false;
+        for line in text.lines().map(str::trim) {
+            if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                in_section = section.trim().eq_ignore_ascii_case(SECTION)
+                    || section.trim().eq_ignore_ascii_case("memreduct");
+            } else if in_section && !line.is_empty() && !line.starts_with([';', '#']) {
+                let (key, value) = line.split_once('=').ok_or_else(invalid)?;
+                let key = key.trim();
+                if key.is_empty() {
+                    return Err(invalid());
+                }
+                if key.eq_ignore_ascii_case("ReductMask2") {
+                    found_mask = true;
+                }
+                if let Some((_, default)) = defaults
+                    .lines()
+                    .filter_map(|s| s.split_once('='))
+                    .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                {
+                    match default {
+                        "true" | "false" => {
+                            parse_bool(value).ok_or_else(invalid)?;
+                        }
+                        _ if key.eq_ignore_ascii_case("StatisticLastReduct") => {
+                            parse_u64(value).ok_or_else(invalid)?;
+                        }
+                        _ => {
+                            parse_u32(value).ok_or_else(invalid)?;
+                        }
+                    }
+                }
+            }
+        }
+        if !found_mask {
+            return Err(invalid());
+        }
+        Ok(Self::parse(&text))
+    }
+
     /// 读取配置；文件不存在或无法读取时返回默认值
     pub fn load(path: &Path) -> Self {
         match std::fs::read(path) {
@@ -326,6 +386,21 @@ impl Settings {
                         0,
                         100,
                     );
+                    true
+                }
+                "smartenabled" => {
+                    settings.smart_enabled = parse_bool(&value).unwrap_or(settings.smart_enabled);
+                    true
+                }
+                "smartseconds" => {
+                    settings.smart_seconds = parse_u32(&value)
+                        .unwrap_or(settings.smart_seconds)
+                        .clamp(1, 300);
+                    true
+                }
+                "pausefullscreen" => {
+                    settings.pause_fullscreen =
+                        parse_bool(&value).unwrap_or(settings.pause_fullscreen);
                     true
                 }
                 "autoreductintervalenable" => {
@@ -487,6 +562,9 @@ impl Settings {
         ));
         out.push_str(&format!("AutoreductEnable={}\n", self.autoreduct_enable));
         out.push_str(&format!("AutoreductValue={}\n", self.autoreduct_value));
+        out.push_str(&format!("SmartEnabled={}\n", self.smart_enabled));
+        out.push_str(&format!("SmartSeconds={}\n", self.smart_seconds));
+        out.push_str(&format!("PauseFullscreen={}\n", self.pause_fullscreen));
         out.push_str(&format!(
             "AutoreductIntervalEnable={}\n",
             self.autoreduct_interval_enable
@@ -549,22 +627,51 @@ impl Settings {
 
     /// 在同目录写完临时文件再替换，写入中断时保留上一份有效配置。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(self.render().as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+        save_atomic(path, self.render().as_bytes())
     }
+}
+
+pub fn save_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_validate_without_falling_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfer.ini");
+        for invalid in [
+            "",
+            "[other]\nReductMask2=1",
+            "[memgo]\nReductMask2=oops",
+            "[memgo]\nReductMask2=1\nSmartEnabled=maybe",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(Settings::import(&path).is_err());
+        }
+        std::fs::write(
+            &path,
+            "[memreduct]\nReductMask2=0xFF\nSmartEnabled=yes\nSmartSeconds=999",
+        )
+        .unwrap();
+        let settings = Settings::import(&path).unwrap();
+        assert!(settings.smart_enabled);
+        assert_eq!(settings.smart_seconds, 300);
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::import(&path).unwrap(), settings);
+    }
 
     #[test]
     fn defaults_match_original() {
@@ -606,6 +713,9 @@ TrayFont=-11|400|0|0|1|Segoe UI
     fn roundtrip_keeps_all_known_keys() {
         let settings = Settings {
             reduct_mask: 0x2B,
+            smart_enabled: true,
+            smart_seconds: 120,
+            pause_fullscreen: true,
             tray_color_bg: 12345,
             is_show_warning_confirmation: false,
             statistic_last_reduct: 1_700_000_000,
@@ -614,6 +724,7 @@ TrayFont=-11|400|0|0|1|Segoe UI
         };
 
         let restored = Settings::parse(&settings.render());
+        assert_eq!(restored, settings);
         assert_eq!(restored.reduct_mask, 0x2B);
         assert_eq!(restored.tray_color_bg, 12345);
         assert!(!restored.is_show_warning_confirmation);

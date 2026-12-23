@@ -8,6 +8,7 @@ pub mod instance;
 pub mod memory;
 pub mod nt;
 pub mod privilege;
+pub mod processes;
 pub mod settings;
 pub mod volume;
 

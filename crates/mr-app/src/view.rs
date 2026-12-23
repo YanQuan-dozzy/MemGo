@@ -2,8 +2,9 @@
 //!
 //! 对齐原版：菜单栏、三组内存指标、分裂式清理按钮、5 页设置、确认对话框、关于。
 
-use crate::{AutoClean, WINDOW_TITLE, tray_tip};
+use crate::{CleanTrigger, PressureWatch, WINDOW_TITLE, tray_tip};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 use gpui::{
@@ -34,8 +35,9 @@ impl SettingsLang for Settings {
 }
 
 pub enum Msg {
-    Sample(MemorySnapshot),
+    Sample(MemorySnapshot, Instant),
     Cleaned(CleanReport),
+    Processes(Result<Vec<mr_core::processes::ProcessUsage>, String>),
     ElevationFinished(Result<(), String>),
     Tray(TrayEvent),
 }
@@ -100,6 +102,17 @@ pub enum Confirm {
     Warning(RegionMask),
     /// 恢复默认设置
     Reset,
+    Import,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Info {
+    About,
+    Guide,
+    Trend,
+    History,
+    Processes,
+    Daily,
 }
 
 /// 界面临时状态
@@ -109,10 +122,10 @@ struct Ui {
     pub menu: Option<Menu>,
     pub regions_popup: bool,
     pub page: Option<Page>,
-    pub about: bool,
-    pub guide: bool,
+    info: Option<Info>,
     pub confirm: Option<Confirm>,
     pub confirm_dont_ask: bool,
+    pending_import: Option<Settings>,
     /// 三个指标分组的折叠状态（原版每组右上角的 ^）
     pub collapsed: [bool; 3],
     pub hwnd: Option<isize>,
@@ -121,11 +134,18 @@ struct Ui {
 
 pub struct State {
     snapshot: MemorySnapshot,
+    monitor: monitor::Monitor,
+    daily: Option<Result<daily::Report, String>>,
+    loading_daily: bool,
+    pressure: PressureWatch,
+    ranking: desktop::Ranking,
+    widget: Option<gpui::WindowHandle<desktop::Widget>>,
+    widget_opening: bool,
     settings: Settings,
     config_path: PathBuf,
     elevated: bool,
     elevating: bool,
-    running: Option<RegionMask>,
+    running: Option<(RegionMask, CleanTrigger)>,
     hotkey: Option<u32>,
     hotkey_failed: bool,
     status: SharedString,
@@ -225,6 +245,13 @@ impl State {
 
         Self {
             snapshot: MemorySnapshot::sample(),
+            monitor: monitor::Monitor::default(),
+            daily: None,
+            loading_daily: false,
+            pressure: PressureWatch::default(),
+            ranking: desktop::Ranking::default(),
+            widget: None,
+            widget_opening: false,
             status: strings.status_ready.into(),
             tone: Tone::Normal,
             hotkey,
@@ -270,13 +297,20 @@ impl State {
         }
     }
 
-    /// 保存配置并同步托盘（外观 + 菜单）
-    fn persist(&mut self, cx: &mut Context<Self>) {
+    fn save_settings(&mut self) {
         if let Err(err) = self.settings.save(&self.config_path) {
             self.status = format!("{}{}", self.strings().status_saved_error, err).into();
             self.tone = Tone::Danger;
         }
+    }
 
+    /// 保存配置并同步托盘（外观 + 菜单）
+    fn persist(&mut self, cx: &mut Context<Self>) {
+        self.save_settings();
+        self.sync_tray(cx);
+    }
+
+    fn sync_tray(&mut self, cx: &mut Context<Self>) {
         if let Some(tray) = self.tray {
             tray.update_style(tray_style_for(&self.settings));
             tray.update_menu(self.menu_state());
@@ -294,8 +328,17 @@ impl State {
 
     pub fn handle(&mut self, msg: Msg, cx: &mut Context<Self>) {
         match msg {
-            Msg::Sample(snapshot) => {
+            Msg::Sample(snapshot, sampled_at) => {
+                if sampled_at.elapsed() >= Duration::from_secs(2) {
+                    return;
+                }
                 self.snapshot = snapshot;
+                self.monitor.sample(&snapshot);
+                self.update_widget(cx);
+                let visible = self.ui.hwnd.is_none_or(win::window_visible);
+                if self.ui.info == Some(Info::Processes) && visible {
+                    self.refresh_processes(false, cx);
+                }
                 if let Some(tray) = self.tray {
                     tray.update(
                         snapshot.physical_percent(),
@@ -303,42 +346,60 @@ impl State {
                     );
                 }
                 // 采样线程只传数据。每次按当前设置判断，避免修改后仍使用启动时的规则。
-                if self.running.is_none()
-                    && self.ui.confirm.is_none()
-                    && let Some(mask) = AutoClean::from_settings(&self.settings, self.elevated).due(
-                        snapshot.physical_percent(),
-                        self.settings.statistic_last_reduct,
-                    )
+                let can_run = self.elevated && !self.busy() && self.ui.confirm.is_none();
+                if let Some((mask, trigger)) = self.pressure.evaluate(
+                    &self.settings,
+                    can_run,
+                    &snapshot,
+                    sampled_at,
+                    win::fullscreen_active,
+                ) {
+                    self.start_clean(mask, trigger, cx);
+                }
+                // 设置和静态对话框不显示实时指标，继续采样但无需每秒重绘。
+                if !visible
+                    || (self.ui.info != Some(Info::Trend)
+                        && (self.ui.page.is_some() || self.ui.info.is_some()))
                 {
-                    self.start_clean(mask, true, cx);
+                    return;
+                }
+            }
+            Msg::Processes(result) => {
+                self.ranking.pending = false;
+                if self.ui.info == Some(Info::Processes) {
+                    self.ranking.rows = Some(result);
                 }
             }
             Msg::Cleaned(report) => {
-                let mask = self.running.take().unwrap_or_default();
+                let Some((mask, trigger)) = self.running.take() else {
+                    return;
+                };
                 self.snapshot = report.after;
 
                 // 原版每次清理都会把时间写进 StatisticLastReduct
-                let now = unix_now();
-                self.settings.statistic_last_reduct = now;
+                self.settings.statistic_last_reduct = unix_now();
+                let record = self
+                    .monitor
+                    .record(win::local_timestamp(), mask, trigger, report);
+                let strings = self.settings.lang().strings();
 
-                if report.all_ok() {
-                    let freed = report.freed_bytes().max(0) as u64;
-                    self.status = self.strings().status_cleaned(&format_bytes(freed)).into();
+                if record.report.all_ok() {
+                    self.status = record.status(strings).into();
                     self.tone = Tone::Success;
                 } else {
-                    let strings = self.strings();
-                    let detail = REGIONS
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, region)| mask & region.mask != 0)
-                        .zip(&report.steps)
-                        .filter(|(_, step)| !step.ok)
-                        .map(|((i, _), step)| {
-                            format!("{} ({:#X})", strings.region_names[i], step.code)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(strings.local("、", ", "));
-                    self.status = self.strings().status_failed(&detail).into();
+                    self.status = strings.status_failed(&record.failures(strings)).into();
+                    self.tone = Tone::Warn;
+                }
+
+                if self.settings.log_clean_results
+                    && let Err(err) = Self::write_log(&self.config_path, record)
+                {
+                    self.status = format!(
+                        "{} · {} {err}",
+                        self.status,
+                        strings.local("日志写入失败", "Log write failed")
+                    )
+                    .into();
                     self.tone = Tone::Warn;
                 }
 
@@ -352,10 +413,8 @@ impl State {
                     );
                 }
 
-                if self.settings.log_clean_results {
-                    self.write_log(&report, mask);
-                }
-                self.persist(cx);
+                // 只有清理时间改变，无需重建托盘菜单或使图标缓存失效。
+                self.save_settings();
             }
             Msg::ElevationFinished(Ok(())) => cx.quit(),
             Msg::ElevationFinished(Err(err)) => {
@@ -373,7 +432,7 @@ impl State {
             TrayEvent::HotkeyFailed => self.hotkey_failed = true,
             TrayEvent::HotkeyClean => {
                 if self.hotkey.is_some() && self.ui.edit.is_none() && self.ui.confirm.is_none() {
-                    self.start_clean(self.settings.reduct_mask, false, cx);
+                    self.start_clean(self.settings.reduct_mask, CleanTrigger::Manual, cx);
                 }
             }
             TrayEvent::Show => {
@@ -406,11 +465,11 @@ impl State {
             }
             TrayEvent::Guide => {
                 self.open_from_tray(cx);
-                self.ui.guide = true;
+                self.ui.info = Some(Info::Guide);
             }
             TrayEvent::About => {
                 self.open_from_tray(cx);
-                self.ui.about = true;
+                self.ui.info = Some(Info::About);
             }
             TrayEvent::Exit => {
                 cx.quit();
@@ -421,28 +480,32 @@ impl State {
     fn open_from_tray(&mut self, cx: &mut Context<Self>) {
         self.ui.menu = None;
         self.ui.regions_popup = false;
-        self.ui.about = false;
-        self.ui.guide = false;
+        self.ui.info = None;
         self.ui.edit = None;
         win::activate_window_by_title(WINDOW_TITLE);
         cx.activate(true);
     }
 
-    fn write_log(&self, report: &CleanReport, mask: RegionMask) {
-        let log = self.config_path.with_file_name("memgo.log");
-        let stamp = win::local_timestamp();
-        let freed = report.freed_bytes();
+    fn write_log(
+        config_path: &std::path::Path,
+        record: &monitor::CleanRecord,
+    ) -> std::io::Result<()> {
+        let log = config_path.with_file_name("memgo.log");
         let line = format!(
-            "[{stamp}] mask={:#04X} freed={} bytes ok={}\n",
-            mask,
-            freed,
-            report.all_ok()
+            "[{}] mask={:#04X} freed={} bytes ok={}\n",
+            record.stamp,
+            record.mask,
+            record
+                .change()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "NA".into()),
+            record.report.all_ok()
         );
-        let _ = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(log)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+            .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
     }
 
     /// 低版本系统上注册表缓存（win8.1+）与合并内存列表（win10+）不可用
@@ -514,19 +577,20 @@ impl State {
             return;
         }
 
-        self.start_clean(mask, false, cx);
+        self.start_clean(mask, CleanTrigger::Manual, cx);
     }
 
     pub(super) fn start_clean(
         &mut self,
         mask: RegionMask,
-        automatic: bool,
+        trigger: CleanTrigger,
         cx: &mut Context<Self>,
     ) {
         if self.busy() || self.ui.confirm.is_some() || mask == 0 {
             return;
         }
 
+        let automatic = trigger != CleanTrigger::Manual;
         if !self.elevated {
             if automatic {
                 return;
@@ -535,7 +599,8 @@ impl State {
             self.relaunch(Some(mask), cx);
             return;
         }
-        self.running = Some(mask);
+        self.running = Some((mask, trigger));
+        self.pressure = PressureWatch::default();
         self.status = SharedString::from(if automatic {
             self.strings().status_auto_cleaning
         } else {
@@ -745,12 +810,17 @@ impl Render for State {
             Some(self.render_confirm(&pal, strings, cx).into_any_element())
         } else if let Some(edit) = &self.ui.edit {
             Some(self.render_editor(edit, &pal, cx).into_any_element())
-        } else if self.ui.guide {
-            Some(self.render_guide(&pal, strings, cx).into_any_element())
-        } else if self.ui.about {
-            Some(self.render_about(&pal, strings, cx).into_any_element())
         } else {
-            None
+            self.ui.info.map(|info| match info {
+                Info::Guide => self.render_guide(&pal, strings, cx).into_any_element(),
+                Info::About => self.render_about(&pal, strings, cx).into_any_element(),
+                Info::Trend => self
+                    .render_trend(&pal, strings, viewport.height < px(500.), cx)
+                    .into_any_element(),
+                Info::History => self.render_history(&pal, strings, cx).into_any_element(),
+                Info::Processes => self.render_processes(&pal, strings, cx).into_any_element(),
+                Info::Daily => self.render_daily(&pal, strings, cx).into_any_element(),
+            })
         };
         root.when_some(modal, |root, panel| {
             root.child(
@@ -774,16 +844,16 @@ impl State {
         if self.ui.confirm.is_some() {
             if name == "escape" {
                 self.ui.confirm = None;
+                self.ui.pending_import = None;
                 self.ui.confirm_dont_ask = false;
             } else if name == "enter" {
                 self.accept_confirm(cx);
             }
         } else if self.ui.edit.is_some() {
             self.edit_key(key, cx);
-        } else if self.ui.about || self.ui.guide {
+        } else if self.ui.info.is_some() {
             if matches!(name, "escape" | "enter") {
-                self.ui.guide = false;
-                self.ui.about = false;
+                self.ui.info = None;
             }
         } else if name == "escape" {
             if self.ui.menu.take().is_none()
@@ -795,13 +865,16 @@ impl State {
             }
         } else if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.shift {
             match name {
-                "f1" | "f2" => {
+                "f1" | "f2" | "f3" | "f4" | "f5" | "f6" => {
                     self.ui.menu = None;
                     self.ui.regions_popup = false;
-                    if name == "f1" {
-                        self.ui.about = true;
-                    } else {
-                        self.ui.page = Some(Page::General);
+                    match name {
+                        "f1" => self.ui.info = Some(Info::About),
+                        "f3" => self.ui.info = Some(Info::Trend),
+                        "f4" => self.ui.info = Some(Info::History),
+                        "f5" => self.show_processes(cx),
+                        "f6" => self.toggle_widget(cx),
+                        _ => self.ui.page = Some(Page::General),
                     }
                 }
                 "enter"
@@ -819,7 +892,11 @@ impl State {
 }
 
 mod components;
+mod daily;
+mod desktop;
 mod editor;
+mod files;
+mod monitor;
 use editor::Edit;
 
 #[cfg(feature = "screenshots")]

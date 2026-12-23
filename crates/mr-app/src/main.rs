@@ -5,7 +5,7 @@ mod icons;
 mod theme;
 mod view;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_channel::unbounded;
 use gpui::{
@@ -36,6 +36,14 @@ fn tray_tip(snapshot: &MemorySnapshot, strings: &i18n::Strings) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanTrigger {
+    Manual,
+    Threshold,
+    Interval,
+    Both,
+}
+
 /// 自动清理判定，对齐原版行为：
 /// - 只在已提权时生效（不会为了自动清理去弹 UAC）
 /// - 两次自动清理之间至少间隔 30 秒
@@ -51,6 +59,64 @@ struct AutoClean {
 
 /// 原版 `AUTOREDUCT_COOLDOWN`
 const AUTOCLEAN_COOLDOWN_SECS: u64 = 30;
+
+/// 只把连续的有效采样计入高占用时间，休眠、采样中断和规则变更都会重新计时。
+#[derive(Default)]
+struct PressureWatch {
+    streak: Option<(Instant, Instant, u32, u32)>,
+}
+
+impl PressureWatch {
+    fn evaluate(
+        &mut self,
+        settings: &Settings,
+        can_run: bool,
+        snapshot: &MemorySnapshot,
+        sampled_at: Instant,
+        fullscreen: impl FnOnce() -> bool,
+    ) -> Option<(RegionMask, CleanTrigger)> {
+        let mut auto = AutoClean::from_settings(settings, can_run);
+        if !can_run
+            || auto.mask == 0
+            || !(auto.threshold_enabled || auto.interval_enabled)
+            || (settings.pause_fullscreen && fullscreen())
+        {
+            self.streak = None;
+            return None;
+        }
+        auto.threshold_enabled = self.ready(settings, snapshot, sampled_at);
+        let trigger = auto.due(snapshot.physical_percent(), settings.statistic_last_reduct)?;
+        Some((auto.mask, trigger))
+    }
+
+    fn ready(&mut self, settings: &Settings, snapshot: &MemorySnapshot, now: Instant) -> bool {
+        let threshold = settings.autoreduct_value;
+        let seconds = settings.smart_seconds;
+        if !settings.autoreduct_enable
+            || snapshot.physical.total_bytes == 0
+            || snapshot.physical_percent() < threshold
+        {
+            self.streak = None;
+            return false;
+        }
+        if !settings.smart_enabled {
+            self.streak = None;
+            return true;
+        }
+        let start = match self.streak {
+            Some((start, prev, t, s))
+                if t == threshold
+                    && s == seconds
+                    && now.duration_since(prev) < Duration::from_millis(2500) =>
+            {
+                start
+            }
+            _ => now,
+        };
+        self.streak = Some((start, now, threshold, seconds));
+        now.duration_since(start).as_secs() >= seconds as u64
+    }
+}
 
 impl AutoClean {
     fn from_settings(settings: &Settings, elevated: bool) -> Self {
@@ -71,7 +137,7 @@ impl AutoClean {
     }
 
     /// `last_run` 是上次清理的 Unix 秒（持久化在 `StatisticLastReduct`）
-    fn due(&self, percent: u32, last_run: u64) -> Option<RegionMask> {
+    fn due(&self, percent: u32, last_run: u64) -> Option<CleanTrigger> {
         if !self.privileged || self.mask == 0 || (!self.threshold_enabled && !self.interval_enabled)
         {
             return None;
@@ -86,7 +152,12 @@ impl AutoClean {
         let by_threshold = self.threshold_enabled && percent >= self.threshold;
         let by_interval = self.interval_enabled && age >= self.interval_secs;
 
-        (by_threshold || by_interval).then_some(self.mask)
+        match (by_threshold, by_interval) {
+            (true, true) => Some(CleanTrigger::Both),
+            (true, false) => Some(CleanTrigger::Threshold),
+            (false, true) => Some(CleanTrigger::Interval),
+            _ => None,
+        }
     }
 }
 
@@ -243,7 +314,9 @@ fn main() {
         });
 
         if let Some(mask) = startup_mask {
-            state.update(cx, |this, cx| this.start_clean(mask, false, cx));
+            state.update(cx, |this, cx| {
+                this.start_clean(mask, CleanTrigger::Manual, cx)
+            });
         }
 
         let state_for_window = state.clone();
@@ -266,7 +339,10 @@ fn main() {
                     loop {
                         let snapshot = MemorySnapshot::sample();
 
-                        if tx.send_blocking(Msg::Sample(snapshot)).is_err() {
+                        if tx
+                            .send_blocking(Msg::Sample(snapshot, Instant::now()))
+                            .is_err()
+                        {
                             break;
                         }
 
@@ -355,9 +431,9 @@ mod tests {
     #[test]
     fn auto_clean_triggers_above_threshold() {
         let auto = auto_clean(10, true);
-        let mask = auto.due(50, stale()).expect("超过阈值应当触发");
-        assert_eq!(mask & REGION_FREEZES, 0);
-        assert_ne!(mask & 0x01, 0);
+        assert_eq!(auto.due(50, stale()), Some(CleanTrigger::Threshold));
+        assert_eq!(auto.mask & REGION_FREEZES, 0);
+        assert_ne!(auto.mask & 0x01, 0);
     }
 
     #[test]
@@ -385,7 +461,8 @@ mod tests {
 
         let auto = AutoClean::from_settings(&settings, true);
 
-        assert_eq!(auto.due(50, stale()), Some(REGION_ALL));
+        assert_eq!(auto.due(50, stale()), Some(CleanTrigger::Threshold));
+        assert_eq!(auto.mask, REGION_ALL);
     }
 
     #[test]
@@ -399,8 +476,76 @@ mod tests {
         let auto = AutoClean::from_settings(&settings, true);
 
         // 90 秒前清理过，1 分钟间隔应当到点
-        assert!(auto.due(5, unix_now() - 90).is_some(), "间隔到点应当触发");
+        assert_eq!(auto.due(5, unix_now() - 90), Some(CleanTrigger::Interval));
         // 刚清理过则不应触发
         assert!(auto.due(5, unix_now()).is_none());
+    }
+
+    #[test]
+    fn smart_cleanup_requires_continuous_pressure_and_resets_on_interruptions() {
+        let mut settings = Settings {
+            autoreduct_enable: true,
+            smart_enabled: true,
+            smart_seconds: 2,
+            pause_fullscreen: true,
+            ..Default::default()
+        };
+        let mut watch = PressureWatch::default();
+        let start = Instant::now();
+        let mut check = |s: &Settings, seconds, percent, fullscreen| {
+            let mut sample = MemorySnapshot::default();
+            sample.physical.total_bytes = 100;
+            sample.physical.used_bytes = percent;
+            watch
+                .evaluate(
+                    s,
+                    true,
+                    &sample,
+                    start + Duration::from_secs(seconds),
+                    || fullscreen,
+                )
+                .map(|(_, trigger)| trigger)
+        };
+        for (time, usage, fullscreen) in [
+            (0, 90, false),
+            (1, 89, false),
+            (2, 94, false),
+            (3, 95, true),
+            (4, 91, false),
+            (5, 90, false),
+            (9, 91, false),
+            (10, 91, false),
+        ] {
+            assert_eq!(check(&settings, time, usage, fullscreen), None);
+        }
+        settings.autoreduct_value = 89;
+        assert_eq!(check(&settings, 11, 92, false), None);
+        assert_eq!(check(&settings, 12, 92, false), None);
+        assert_eq!(
+            check(&settings, 13, 92, false),
+            Some(CleanTrigger::Threshold)
+        );
+        settings.autoreduct_interval_enable = true;
+        assert_eq!(check(&settings, 14, 93, true), None);
+        assert_eq!(
+            check(&settings, 15, 93, false),
+            Some(CleanTrigger::Interval)
+        );
+        settings.pause_fullscreen = false;
+        settings.smart_enabled = false;
+        assert_eq!(check(&settings, 16, 93, true), Some(CleanTrigger::Both));
+    }
+
+    #[test]
+    fn auto_clean_reports_both_triggers_for_one_run() {
+        let settings = Settings {
+            autoreduct_enable: true,
+            autoreduct_value: 80,
+            autoreduct_interval_enable: true,
+            autoreduct_interval_value: 1,
+            ..Settings::default()
+        };
+        let auto = AutoClean::from_settings(&settings, true);
+        assert_eq!(auto.due(80, unix_now() - 90), Some(CleanTrigger::Both));
     }
 }

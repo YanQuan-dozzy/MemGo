@@ -4,6 +4,7 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Field {
     Threshold,
+    Duration,
     Interval,
     Warning,
     Danger,
@@ -11,7 +12,9 @@ pub(super) enum Field {
 
 impl Field {
     fn bounds(self) -> (u32, u32) {
-        if self == Self::Interval {
+        if self == Self::Duration {
+            (1, 300)
+        } else if self == Self::Interval {
             (1, 1440)
         } else {
             (0, 100)
@@ -21,6 +24,7 @@ impl Field {
     fn get(self, settings: &Settings) -> u32 {
         match self {
             Self::Threshold => settings.autoreduct_value,
+            Self::Duration => settings.smart_seconds,
             Self::Interval => settings.autoreduct_interval_value,
             Self::Warning => settings.tray_level_warning,
             Self::Danger => settings.tray_level_danger,
@@ -32,6 +36,7 @@ impl Field {
         let value = value.clamp(min, max);
         match self {
             Self::Threshold => settings.autoreduct_value = value,
+            Self::Duration => settings.smart_seconds = value,
             Self::Interval => settings.autoreduct_interval_value = value,
             Self::Warning => settings.tray_level_warning = value,
             Self::Danger => settings.tray_level_danger = value,
@@ -39,7 +44,9 @@ impl Field {
     }
 
     fn unit(self, s: &Strings) -> &str {
-        if self == Self::Interval {
+        if self == Self::Duration {
+            s.local("秒", "s")
+        } else if self == Self::Interval {
             s.minutes
         } else {
             "%"
@@ -49,6 +56,7 @@ impl Field {
     fn label(self, s: &Strings) -> &'static str {
         match self {
             Self::Threshold => s.tray_threshold,
+            Self::Duration => s.local("持续高占用时间", "Time above threshold"),
             Self::Interval => s.tray_interval,
             Self::Warning => s.level_warning,
             Self::Danger => s.level_danger,
@@ -310,6 +318,7 @@ mod tests {
     fn numeric_limits_match_ini() {
         for field in [
             Field::Threshold,
+            Field::Duration,
             Field::Warning,
             Field::Danger,
             Field::Interval,

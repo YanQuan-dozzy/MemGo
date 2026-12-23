@@ -467,7 +467,12 @@ impl State {
             "m-startmin" => Icon::Minimize,
             "m-autorun" => Icon::Power,
             "m-zh" | "m-en" | "m-lang-auto" => Icon::Globe,
-            "m-config" => Icon::Folder,
+            "m-config" | "m-import" => Icon::Folder,
+            "m-export" | "m-report" => Icon::File,
+            "m-trend" => Icon::Trend,
+            "m-processes" => Icon::Layers,
+            "m-widget" => Icon::Tray,
+            "m-history" | "m-daily" => Icon::Clock,
             "m-guide" => Icon::Book,
             "m-about" => Icon::Info,
             "reg-mpl" | "reg-sbl" => Icon::Warn,
@@ -482,7 +487,13 @@ impl State {
             .items_center()
             .gap(px(8.))
             .px(px(8.))
-            .min_h(px(if REGION_IDS.contains(&id) { 26. } else { 30. }))
+            .min_h(px(
+                if REGION_IDS.contains(&id) || self.ui.menu == Some(Menu::View) {
+                    26.
+                } else {
+                    30.
+                },
+            ))
             .rounded(px(6.))
             .text_sm()
             .child(glyph.draw(
@@ -541,6 +552,46 @@ impl State {
                     )
                     .into_any_element(),
                 );
+                for (id, text, action, enabled) in [
+                    (
+                        "m-import",
+                        strings.local("导入配置…", "Import settings…"),
+                        win::FileAction::Import,
+                        !self.busy(),
+                    ),
+                    (
+                        "m-export",
+                        strings.local("导出配置…", "Export settings…"),
+                        win::FileAction::Export,
+                        true,
+                    ),
+                    (
+                        "m-report",
+                        strings.local("导出清理报表…", "Export report…"),
+                        win::FileAction::Report,
+                        self.monitor.has_records(),
+                    ),
+                ] {
+                    rows.push(
+                        self.menu_row(id, text.into(), None, enabled, cx, move |this, cx| {
+                            this.file_action(action, cx)
+                        })
+                        .into_any_element(),
+                    );
+                }
+                rows.push(
+                    self.menu_row(
+                        "m-daily",
+                        strings
+                            .local("清理日志按日汇总", "Daily log summary")
+                            .into(),
+                        None,
+                        true,
+                        cx,
+                        Self::show_daily,
+                    )
+                    .into_any_element(),
+                );
                 rows.push(div().h(px(1.)).bg(rgb(pal.border)).into_any_element());
                 rows.push(
                     self.menu_row("m-exit", strings.exit.into(), None, true, cx, |_, cx| {
@@ -550,6 +601,48 @@ impl State {
                 );
             }
             Menu::View => {
+                for (id, label, shortcut, info) in [
+                    ("m-trend", strings.trend, "F3", Info::Trend),
+                    ("m-history", strings.history, "F4", Info::History),
+                    (
+                        "m-processes",
+                        strings.local("进程排行", "Top processes"),
+                        "F5",
+                        Info::Processes,
+                    ),
+                ] {
+                    rows.push(
+                        self.menu_row(
+                            id,
+                            format!("{label}    {shortcut}"),
+                            None,
+                            true,
+                            cx,
+                            move |this, cx| {
+                                if info == Info::Processes {
+                                    this.show_processes(cx);
+                                } else {
+                                    this.ui.info = Some(info);
+                                }
+                            },
+                        )
+                        .into_any_element(),
+                    );
+                }
+                rows.push(
+                    self.menu_row(
+                        "m-widget",
+                        strings
+                            .local("桌面悬浮窗    F6", "Mini monitor    F6")
+                            .into(),
+                        Some(self.widget.is_some()),
+                        !self.widget_opening,
+                        cx,
+                        Self::toggle_widget,
+                    )
+                    .into_any_element(),
+                );
+                rows.push(div().h(px(1.)).bg(rgb(pal.border)).into_any_element());
                 rows.push(
                     self.menu_row(
                         "m-top",
@@ -707,7 +800,7 @@ impl State {
                         true,
                         cx,
                         |this, _| {
-                            this.ui.guide = true;
+                            this.ui.info = Some(Info::Guide);
                         },
                     )
                     .into_any_element(),
@@ -734,7 +827,7 @@ impl State {
                         true,
                         cx,
                         |this, cx| {
-                            this.ui.about = true;
+                            this.ui.info = Some(Info::About);
                             cx.notify();
                         },
                     )
@@ -832,7 +925,7 @@ impl State {
                     self.persist(cx);
                 }
 
-                self.start_clean(mask, false, cx);
+                self.start_clean(mask, CleanTrigger::Manual, cx);
             }
             Confirm::Warning(mask) => {
                 if dont_ask {
@@ -843,6 +936,7 @@ impl State {
                 self.apply_region_toggle(mask, cx);
             }
             Confirm::Reset => self.reset_settings(cx),
+            Confirm::Import => self.apply_import(cx),
         }
 
         cx.notify();
@@ -879,6 +973,12 @@ impl State {
                 (strings.warning_title, strings.warning_text, names, true)
             }
             Confirm::Reset => (strings.reset, strings.reset_confirm, String::new(), false),
+            Confirm::Import => (
+                strings.local("导入配置", "Import settings"),
+                strings.local("替换当前配置？清理区域、自动清理和热键会随之更改。开机启动和上次清理时间保持不变。", "Replace current settings, including cleanup areas, automation and hotkeys? Startup and the last cleanup time will stay unchanged."),
+                self.import_summary(strings),
+                false,
+            ),
         };
 
         let dont_ask = self.ui.confirm_dont_ask;
@@ -979,6 +1079,7 @@ impl State {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.ui.confirm = None;
+                                this.ui.pending_import = None;
                                 this.ui.confirm_dont_ask = false;
                                 cx.notify();
                             }))
@@ -987,7 +1088,7 @@ impl State {
             )
     }
 
-    fn info_dialog(
+    pub(super) fn info_dialog(
         &self,
         pal: &Palette,
         cx: &mut Context<Self>,
@@ -1026,8 +1127,7 @@ impl State {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(pal.accent_hover)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.ui.about = false;
-                        this.ui.guide = false;
+                        this.ui.info = None;
                         cx.notify();
                     }))
                     .child(self.strings().close),
@@ -1101,16 +1201,16 @@ impl State {
                 Icon::Clock,
                 s.local("自动清理", "Automatic cleanup"),
                 s.local(
-                    "以管理员身份运行后，在内存清理页设置占用率或时间间隔。",
-                    "Run as administrator and set a threshold or interval in Memory.",
+                    "以管理员身份设置占用率或时间间隔。可要求持续达标，或在全屏时暂停自动清理。",
+                    "As administrator, set a threshold or timer. You can require sustained usage or pause during fullscreen.",
                 ),
             ),
             (
                 Icon::Keyboard,
                 s.local("快捷键", "Shortcuts"),
                 s.local(
-                    "F1 关于  ·  F2 设置  ·  Enter 清理  ·  Esc 返回",
-                    "F1 About  ·  F2 Settings  ·  Enter Clean  ·  Esc Back",
+                    "F1 关于  ·  F2 设置  ·  F3 内存趋势  ·  F4 清理记录  ·  F5 进程排行  ·  F6 悬浮窗  ·  Enter 清理  ·  Esc 返回",
+                    "F1 About  ·  F2 Settings  ·  F3 Memory trend  ·  F4 Cleanup history  ·  F5 Top processes  ·  F6 Mini monitor  ·  Enter Clean  ·  Esc Back",
                 ),
             ),
             (
@@ -1724,6 +1824,25 @@ impl State {
                     .child(
                         div()
                             .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(self.check_row(
+                                "auto-smart",
+                                strings.local("持续达标才清理", "Sustain threshold").into(),
+                                self.settings.smart_enabled,
+                                elevated && threshold,
+                                cx,
+                                |this| this.settings.smart_enabled = !this.settings.smart_enabled,
+                            ))
+                            .child(self.stepper(
+                                Field::Duration,
+                                elevated && threshold && self.settings.smart_enabled,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
                             .justify_between()
                             .items_center()
                             .child(self.check_row(
@@ -1738,6 +1857,21 @@ impl State {
                                 },
                             ))
                             .child(self.stepper(Field::Interval, interval && elevated, cx)),
+                    )
+                    .child(
+                        self.check_row(
+                            "auto-pause",
+                            strings
+                                .local(
+                                    "全屏或演示时暂停自动清理",
+                                    "Pause during fullscreen or presentations",
+                                )
+                                .into(),
+                            self.settings.pause_fullscreen,
+                            elevated,
+                            cx,
+                            |this| this.settings.pause_fullscreen = !this.settings.pause_fullscreen,
+                        ),
                     ),
             )
             .child(
